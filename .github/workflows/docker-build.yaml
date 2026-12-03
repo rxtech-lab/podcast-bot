@@ -121,24 +121,50 @@ jobs:
           version: latest
 
       - name: Configure kubeconfig
+        id: kubeconfig
         shell: bash
+        env:
+          KUBE_CONFIG_B64: ${{ secrets.K8S_CONFIG_FILE_B64 }}
         run: |
-          mkdir -p ~/.kube
-          echo "${{ secrets.K8S_CONFIG_FILE_B64 }}" | base64 -d > ~/.kube/config
-          chmod 600 ~/.kube/config
-          kubectl cluster-info
+          umask 077
+          config="$RUNNER_TEMP/deploy-kubeconfig"
+          printf '%s' "$KUBE_CONFIG_B64" | base64 --decode > "$config"
+          context=$(kubectl --kubeconfig "$config" config current-context)
+          echo "KUBECONFIG=$config" >> "$GITHUB_ENV"
+          if [[ "$context" == "flowcy-cluster" ]]; then
+            echo "flowcy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "flowcy=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Apply Kubernetes manifests
+      - name: Verify legacy cluster connection
+        if: steps.kubeconfig.outputs.flowcy == 'false'
+        run: kubectl cluster-info
+
+      - name: Apply legacy Kubernetes manifests
+        if: steps.kubeconfig.outputs.flowcy == 'false'
         run: kubectl kustomize k8s/ | kubectl apply -f -
 
       - name: Update StatefulSet image
+        env:
+          IMAGE_TAG: ${{ needs.build-image.outputs.image-tag }}
         run: |
-          kubectl set image "${K8S_WORKLOAD}" \
-            "${K8S_CONTAINER}=${IMAGE}:${{ needs.build-image.outputs.image-tag }}" \
-            -n "${K8S_NAMESPACE}"
+          kubectl --namespace "$K8S_NAMESPACE" set image "$K8S_WORKLOAD" \
+            "$K8S_CONTAINER=$IMAGE:$IMAGE_TAG"
 
       - name: Wait for rollout
-        run: kubectl rollout status "${K8S_WORKLOAD}" -n "${K8S_NAMESPACE}" --timeout=300s
+        env:
+          IS_FLOWCY: ${{ steps.kubeconfig.outputs.flowcy }}
+        run: |
+          if [[ "$IS_FLOWCY" == "true" ]]; then
+            replicas=$(kubectl --namespace "$K8S_NAMESPACE" get "$K8S_WORKLOAD" -o jsonpath='{.spec.replicas}')
+            if [[ "$replicas" == "0" ]]; then
+              echo "::notice::Image staged on Flowcy. The StatefulSet is scaled to zero."
+              exit 0
+            fi
+          fi
+          kubectl --namespace "$K8S_NAMESPACE" rollout status "$K8S_WORKLOAD" --timeout=300s
 
-      - name: Verify deployment
+      - name: Verify legacy deployment
+        if: steps.kubeconfig.outputs.flowcy == 'false'
         run: kubectl get pods,services,ingress -n "${K8S_NAMESPACE}"
